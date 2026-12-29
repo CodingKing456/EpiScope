@@ -1,5 +1,4 @@
-#INstall using the command:
-#python -m pip install -r requirements.txt
+
 import os
 import re
 import sqlite3
@@ -12,7 +11,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
-from fastapi.middleware.cors import CORSMiddleware
 
 import httpx
 from fastapi import FastAPI, HTTPException, Header, Query
@@ -51,7 +49,7 @@ COUNTRIES = [
 
 if not SECRET_KEY:
     raise RuntimeError(
-        "Set the EPISCOPE_SECRET_KEY environment variable before starting EpiScope."
+        "Set the EPISCOPE_SECRET_KEY environment variable."
     )
 
 app = FastAPI(
@@ -59,7 +57,6 @@ app = FastAPI(
     description="Global disease intelligence platform using official public-health sources",
     version="3.0.0"
 )
-from fastapi.middleware.cors import CORSMiddleware
 
 app.add_middleware(
     CORSMiddleware,
@@ -67,29 +64,6 @@ app.add_middleware(
         "https://episcopeai.netlify.app"
     ],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "https://6b33c31956bdede54dc1d051--taupe-mousse-2ca70b.netlify.app"
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"]
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:8000",
-        "http://localhost:8000",
-        "http://127.0.0.1:5500",
-        "http://localhost:5500"
-    ],
-    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"]
 )
@@ -107,7 +81,9 @@ def initialize_database():
 
     if schema_path.exists():
         with connect() as db:
-            db.executescript(schema_path.read_text(encoding="utf-8"))
+            db.executescript(
+                schema_path.read_text(encoding="utf-8")
+            )
 
 
 def hash_password(password):
@@ -131,7 +107,7 @@ def verify_password(password, stored):
             200000
         ).hex()
         return hmac.compare_digest(actual, expected)
-    except ValueError:
+    except (ValueError, AttributeError):
         return False
 
 
@@ -230,6 +206,15 @@ class AssistantRequest(BaseModel):
     message: str = Field(min_length=2, max_length=3000)
     provider: str
     api_key: str = Field(min_length=10, max_length=500)
+
+
+class SIRRequest(BaseModel):
+    population: int = Field(gt=0, le=1000000000)
+    initial_infected: int = Field(gt=0)
+    initial_recovered: int = Field(default=0, ge=0)
+    beta: float = Field(gt=0, le=10)
+    gamma: float = Field(gt=0, le=10)
+    days: int = Field(default=100, ge=1, le=1000)
 
 
 async def fetch_who_alerts(force=False):
@@ -369,7 +354,7 @@ def sources():
                 "url": "https://www.cdc.gov/"
             }
         ],
-        "notice": "EpiScope currently retrieves its live outbreak feed from WHO. Other listed sources are provided for reference and are not yet connected as live feeds."
+        "notice": "Only the WHO feed is currently connected as a live feed."
     }
 
 
@@ -642,14 +627,12 @@ async def assistant(
         "You are EpiScope AI, an educational epidemiology and public-health "
         "assistant. Explain diseases, transmission, prevention, surveillance "
         "and epidemiology in clear, age-appropriate language. Never diagnose "
-        "a person, determine what illness they have, or prescribe treatment. "
-        "Never invent outbreak reports, statistics, dates, locations or "
-        "sources. Use the supplied WHO records only when discussing current "
-        "WHO publications. Distinguish general educational knowledge from "
-        "official reports. WHO Disease Outbreak News is not a complete list "
-        "of all global events. If the records do not answer a question, say "
-        "so. Encourage people with personal health concerns to speak with a "
-        "qualified healthcare professional."
+        "a person or prescribe treatment. Never invent outbreak reports, "
+        "statistics, dates, locations or sources. Distinguish general "
+        "educational knowledge from official reports. WHO Disease Outbreak "
+        "News is not a complete list of all global events. If the records "
+        "do not answer a question, say so. Encourage people with personal "
+        "health concerns to speak with a qualified healthcare professional."
     )
 
     user_message = (
@@ -678,6 +661,60 @@ async def assistant(
             "Educational information only. EpiScope AI does not diagnose "
             "medical conditions."
         )
+    }
+
+
+@app.post("/simulate/sir")
+def simulate_sir(data: SIRRequest):
+    if data.initial_infected + data.initial_recovered > data.population:
+        raise HTTPException(
+            status_code=400,
+            detail="Initial infected and recovered cannot exceed population."
+        )
+
+    susceptible = (
+        data.population
+        - data.initial_infected
+        - data.initial_recovered
+    )
+    infected = data.initial_infected
+    recovered = data.initial_recovered
+
+    S = [susceptible]
+    I = [infected]
+    R = [recovered]
+    days = [0]
+
+    for day in range(1, data.days + 1):
+        new_infections = min(
+            susceptible,
+            data.beta * susceptible * infected / data.population
+        )
+        new_recoveries = min(
+            infected,
+            data.gamma * infected
+        )
+
+        susceptible -= new_infections
+        infected += new_infections - new_recoveries
+        recovered += new_recoveries
+
+        S.append(susceptible)
+        I.append(infected)
+        R.append(recovered)
+        days.append(day)
+
+    return {
+        "days": days,
+        "susceptible": S,
+        "infected": I,
+        "recovered": R,
+        "population": data.population,
+        "parameters": {
+            "beta": data.beta,
+            "gamma": data.gamma
+        },
+        "notice": "Mathematical simulation only; not a forecast of a real outbreak."
     }
 
 
