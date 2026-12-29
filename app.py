@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
-
+from fastapi.middleware.cors import CORSMiddleware
 
 import httpx
 from fastapi import FastAPI, HTTPException, Header, Query
@@ -60,6 +60,16 @@ app = FastAPI(
     version="3.0.0"
 )
 from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://episcopeai.netlify.app"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"]
+)
 
 app.add_middleware(
     CORSMiddleware,
