@@ -198,8 +198,8 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: str
-    password: str
+    Email: str
+    Password: str
 
 
 class AssistantRequest(BaseModel):
@@ -268,7 +268,7 @@ async def fetch_who_alerts(force=False):
                 "url": link,
                 "published": published,
                 "source": "World Health Organization",
-                "source_type": "Official WHO publication",
+                "source_type": "Official World Health Organization publication",
                 "verification": "Published by WHO",
                 "classification": "Confirmed or potential public-health event; consult original report",
                 "country": country,
