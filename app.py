@@ -198,8 +198,8 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    Email: str
-    Password: str
+    email: str
+    password: str
 
 
 class AssistantRequest(BaseModel):
