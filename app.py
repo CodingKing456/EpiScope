@@ -7,13 +7,17 @@ import secrets
 import hmac
 import time
 import html
+import csv
+import io
+from email.utils import parsedate_to_datetime
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from html.parser import HTMLParser
 from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Header, Query
+from fastapi import FastAPI, HTTPException, Header, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -54,8 +58,8 @@ if not SECRET_KEY:
 
 app = FastAPI(
     title="EpiScope API",
-    description="Global disease intelligence platform using official public-health sources",
-    version="3.0.0"
+    description="Global public-health intelligence, historical reports and community prevention resources",
+    version="4.0.0"
 )
 
 app.add_middleware(
@@ -79,11 +83,19 @@ def connect():
 def initialize_database():
     schema_path = BASE_DIR / "schema.sql"
 
-    if schema_path.exists():
-        with connect() as db:
-            db.executescript(
-                schema_path.read_text(encoding="utf-8")
+    with connect() as db:
+        if schema_path.exists():
+            db.executescript(schema_path.read_text(encoding="utf-8"))
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS watchlist (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                keyword TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, keyword),
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             )
+        """)
 
 
 def hash_password(password):
@@ -207,14 +219,6 @@ class AssistantRequest(BaseModel):
     provider: str
     api_key: str = Field(min_length=10, max_length=500)
 
-
-class SIRRequest(BaseModel):
-    population: int = Field(gt=0, le=1000000000)
-    initial_infected: int = Field(gt=0)
-    initial_recovered: int = Field(default=0, ge=0)
-    beta: float = Field(gt=0, le=10)
-    gamma: float = Field(gt=0, le=10)
-    days: int = Field(default=100, ge=1, le=1000)
 
 
 async def fetch_who_alerts(force=False):
@@ -402,6 +406,113 @@ async def official_alerts(
             "of all global outbreaks. Open the original publication for "
             "its exact classification and location."
         )
+    }
+
+
+HISTORY_CACHE = {}
+
+class WHOArchiveParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.current_href = None
+        self.current_text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.current_href = dict(attrs).get("href")
+            self.current_text = []
+
+    def handle_data(self, data):
+        if self.current_href is not None:
+            self.current_text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.current_href is not None:
+            label = clean_text(" ".join(self.current_text))
+            self.links.append((self.current_href, label))
+            self.current_href = None
+            self.current_text = []
+
+
+@app.get("/historical-reports")
+async def historical_reports(
+    year: int = Query(default=2020, ge=1996, le=2026),
+    search: Optional[str] = Query(default=None, max_length=100)
+):
+    now = time.time()
+    cached = HISTORY_CACHE.get(year)
+
+    if cached and now - cached["updated"] < 1800:
+        reports = cached["reports"]
+    else:
+        archive_url = f"https://www.who.int/emergencies/emergency-events/item/{year}"
+        try:
+            async with httpx.AsyncClient(
+                timeout=30,
+                follow_redirects=True,
+                headers={"User-Agent": "EpiScope/3.1 public-health-archive"}
+            ) as client:
+                response = await client.get(archive_url)
+                response.raise_for_status()
+
+            parser = WHOArchiveParser()
+            parser.feed(response.text)
+            reports = []
+            seen = set()
+
+            for href, label in parser.links:
+                full_url = httpx.URL(archive_url).join(href)
+                parsed = urlparse(str(full_url))
+                if parsed.hostname not in ["who.int", "www.who.int"]:
+                    continue
+                if not ("/disease-outbreak-news/item/" in parsed.path or "/csr/don/" in parsed.path):
+                    continue
+                if str(full_url) in seen:
+                    continue
+                seen.add(str(full_url))
+                headline = clean_text(label.split("|")[0])
+                headline = re.sub(r"^Disease Outbreak News\s*", "", headline, flags=re.IGNORECASE)
+                date_match = re.search(r"\b\d{1,2}\s+[A-Za-z]+\s+\d{4}\b", headline)
+                report_date = date_match.group(0) if date_match else str(year)
+                title = re.sub(r"\s+\d{1,2}\s+[A-Za-z]+\s+\d{4}\s*$", "", headline).strip(" -|")
+                if not title:
+                    title = headline or f"WHO Disease Outbreak News report ({year})"
+                reports.append({
+                    "title": title,
+                    "date": report_date,
+                    "year": year,
+                    "url": str(full_url),
+                    "source": "World Health Organization",
+                    "source_type": "Historical Disease Outbreak News"
+                })
+
+            def report_date_key(item):
+                try:
+                    return time.strptime(item["date"], "%d %B %Y")
+                except ValueError:
+                    return time.gmtime(0)
+
+            reports.sort(key=report_date_key, reverse=True)
+            HISTORY_CACHE[year] = {"reports": reports, "updated": now}
+        except Exception:
+            if cached:
+                reports = cached["reports"]
+            else:
+                raise HTTPException(status_code=502, detail=f"Unable to retrieve the WHO historical archive for {year}.")
+
+    filtered = reports
+    if search and search.strip():
+        term = search.strip().lower()
+        filtered = [report for report in reports if term in (report["title"] + " " + report.get("date", "")).lower()]
+
+    return {
+        "year": year,
+        "count": len(filtered),
+        "reports": filtered,
+        "source": "World Health Organization",
+        "archive_url": f"https://www.who.int/emergencies/emergency-events/item/{year}",
+        "notice": "These are historical WHO Disease Outbreak News publications. They are source records, not current alerts. Open each original WHO report for its full description, response information and outcome."
     }
 
 
@@ -664,58 +775,141 @@ async def assistant(
     }
 
 
-@app.post("/simulate/sir")
-def simulate_sir(data: SIRRequest):
-    if data.initial_infected + data.initial_recovered > data.population:
-        raise HTTPException(
-            status_code=400,
-            detail="Initial infected and recovered cannot exceed population."
-        )
+class WatchlistRequest(BaseModel):
+    keyword: str = Field(min_length=2, max_length=80)
 
-    susceptible = (
-        data.population
-        - data.initial_infected
-        - data.initial_recovered
-    )
-    infected = data.initial_infected
-    recovered = data.initial_recovered
 
-    S = [susceptible]
-    I = [infected]
-    R = [recovered]
-    days = [0]
-
-    for day in range(1, data.days + 1):
-        new_infections = min(
-            susceptible,
-            data.beta * susceptible * infected / data.population
-        )
-        new_recoveries = min(
-            infected,
-            data.gamma * infected
-        )
-
-        susceptible -= new_infections
-        infected += new_infections - new_recoveries
-        recovered += new_recoveries
-
-        S.append(susceptible)
-        I.append(infected)
-        R.append(recovered)
-        days.append(day)
-
+@app.get("/analytics")
+async def analytics():
+    alerts, available = await fetch_who_alerts()
+    country_counts = {}
+    month_counts = {}
+    for alert in alerts:
+        country = alert.get("country")
+        if country:
+            country_counts[country] = country_counts.get(country, 0) + 1
+        published = alert.get("published", "")
+        try:
+            parsed = parsedate_to_datetime(published)
+            month = parsed.strftime("%Y-%m")
+            month_counts[month] = month_counts.get(month, 0) + 1
+        except Exception:
+            pass
     return {
-        "days": days,
-        "susceptible": S,
-        "infected": I,
-        "recovered": R,
-        "population": data.population,
-        "parameters": {
-            "beta": data.beta,
-            "gamma": data.gamma
-        },
-        "notice": "Mathematical simulation only; not a forecast of a real outbreak."
+        "source": "World Health Organization Disease Outbreak News RSS",
+        "feed_available": available,
+        "publication_count": len(alerts),
+        "countries_mentioned": len(country_counts),
+        "country_publications": [
+            {"country": key, "publications": value}
+            for key, value in sorted(country_counts.items(), key=lambda item: item[1], reverse=True)
+        ],
+        "monthly_publications": [
+            {"month": key, "publications": value}
+            for key, value in sorted(month_counts.items())
+        ],
+        "interpretation": "These charts count publications returned by the current WHO feed. They do not measure disease incidence, prevalence, severity or the total number of outbreaks."
     }
+
+
+@app.get("/community/resources")
+def community_resources(language: str = Query(default="en", pattern="^(en|ne)$")):
+    if language == "ne":
+        resources = [
+            {"category": "सामान्य स्वास्थ्य", "title": "हातको स्वच्छता", "description": "खाना खानुअघि, शौचालय प्रयोग गरेपछि र फोहोर छोएपछि साबुनपानीले हात धुनुहोस्।", "url": "https://www.who.int/health-topics/hand-hygiene", "organization": "WHO"},
+            {"category": "रोग रोकथाम", "title": "खोपसम्बन्धी जानकारी", "description": "खोपबारे आधिकारिक जानकारी लिनुहोस् र आफ्नो उमेर तथा अवस्थाअनुसार स्वास्थ्यकर्मीसँग सल्लाह गर्नुहोस्।", "url": "https://www.who.int/health-topics/vaccines-and-immunization", "organization": "WHO"},
+            {"category": "सुरक्षित पानी", "title": "पानी, सरसफाइ र स्वच्छता", "description": "सुरक्षित पिउने पानी र सरसफाइले पानी तथा खानाबाट सर्ने रोगको जोखिम घटाउन मद्दत गर्छ।", "url": "https://www.who.int/health-topics/water-sanitation-and-hygiene-wash", "organization": "WHO"},
+            {"category": "नेपाल", "title": "इपिडिमियोलोजी तथा रोग नियन्त्रण महाशाखा", "description": "नेपालका आधिकारिक रोग निगरानी तथा जनस्वास्थ्य सूचनाका लागि EDCD हेर्नुहोस्।", "url": "https://edcd.gov.np/", "organization": "EDCD Nepal"}
+        ]
+    else:
+        resources = [
+            {"category": "Everyday prevention", "title": "Hand hygiene", "description": "Wash hands with soap and water before eating, after using the toilet and after contact with potentially contaminated surfaces.", "url": "https://www.who.int/health-topics/hand-hygiene", "organization": "WHO"},
+            {"category": "Disease prevention", "title": "Vaccines and immunization", "description": "Use official immunization information and ask a qualified health worker about recommendations for your age and circumstances.", "url": "https://www.who.int/health-topics/vaccines-and-immunization", "organization": "WHO"},
+            {"category": "Safe water", "title": "Water, sanitation and hygiene", "description": "Safe drinking water, sanitation and hygiene help reduce risks from water- and food-related diseases.", "url": "https://www.who.int/health-topics/water-sanitation-and-hygiene-wash", "organization": "WHO"},
+            {"category": "Respiratory health", "title": "Infection prevention and control", "description": "Follow current advice from public-health authorities, improve indoor ventilation where possible and stay informed during respiratory illness outbreaks.", "url": "https://www.who.int/health-topics/infection-prevention-and-control", "organization": "WHO"},
+            {"category": "Nepal public health", "title": "Epidemiology and Disease Control Division", "description": "Official Nepal public-health information and disease-control resources.", "url": "https://edcd.gov.np/", "organization": "EDCD Nepal"},
+            {"category": "Global alerts", "title": "WHO Disease Outbreak News", "description": "Read official publications about selected confirmed and potential acute public-health events.", "url": "https://www.who.int/emergencies/disease-outbreak-news", "organization": "WHO"}
+        ]
+    return {
+        "language": language,
+        "resources": resources,
+        "community_note": "Educational resources only. Follow current advice from local public-health authorities and qualified health professionals."
+    }
+
+
+@app.get("/community/campaigns")
+def community_campaigns():
+    return {
+        "campaigns": [
+            {"title": "Clean Hands, Safer Communities", "goal": "Promote everyday hand hygiene in schools and shared spaces.", "actions": ["Share an official hand-hygiene resource", "Place reminders near handwashing facilities", "Discuss when handwashing is important"], "source": "WHO", "url": "https://www.who.int/health-topics/hand-hygiene"},
+            {"title": "Trusted Information First", "goal": "Help people distinguish official health information from rumours.", "actions": ["Check the publishing organisation", "Check the publication date", "Open the original report before sharing"], "source": "WHO", "url": "https://www.who.int/emergencies/disease-outbreak-news"},
+            {"title": "Safe Water Awareness", "goal": "Encourage safe water, sanitation and hygiene practices.", "actions": ["Share local authority guidance", "Promote safe water storage", "Learn where to find official water-quality information"], "source": "WHO", "url": "https://www.who.int/health-topics/water-sanitation-and-hygiene-wash"}
+        ]
+    }
+
+
+@app.get("/watchlist")
+def get_watchlist(authorization: Optional[str] = Header(default=None)):
+    user = get_user(authorization)
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id, keyword, created_at FROM watchlist WHERE user_id = ? ORDER BY created_at DESC",
+            (user["id"],)
+        ).fetchall()
+    return {"items": [dict(row) for row in rows]}
+
+
+@app.post("/watchlist")
+def add_watchlist_item(data: WatchlistRequest, authorization: Optional[str] = Header(default=None)):
+    user = get_user(authorization)
+    keyword = data.keyword.strip()
+    if len(keyword) < 2:
+        raise HTTPException(status_code=422, detail="Enter at least two characters.")
+    try:
+        with connect() as db:
+            cursor = db.execute(
+                "INSERT INTO watchlist (user_id, keyword) VALUES (?, ?)",
+                (user["id"], keyword)
+            )
+            item_id = cursor.lastrowid
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="This watchlist term already exists.")
+    return {"id": item_id, "keyword": keyword, "message": "Watchlist term saved."}
+
+
+@app.delete("/watchlist/{item_id}")
+def delete_watchlist_item(item_id: int, authorization: Optional[str] = Header(default=None)):
+    user = get_user(authorization)
+    with connect() as db:
+        cursor = db.execute(
+            "DELETE FROM watchlist WHERE id = ? AND user_id = ?",
+            (item_id, user["id"])
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Watchlist item not found.")
+    return {"message": "Watchlist item removed."}
+
+
+@app.get("/reports/export.csv")
+async def export_reports(authorization: Optional[str] = Header(default=None)):
+    get_user(authorization)
+    alerts, available = await fetch_who_alerts()
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Title", "Published", "Country", "Description", "Source", "Source URL", "Feed Available"])
+    for alert in alerts:
+        writer.writerow([
+            alert.get("title", ""), alert.get("published", ""),
+            alert.get("country") or "Not confidently identified",
+            alert.get("description", ""), alert.get("source", "WHO"),
+            alert.get("url", ""), "yes" if available else "no"
+        ])
+    content = "\ufeff" + output.getvalue()
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=episcope-who-publications.csv"}
+    )
 
 
 @app.delete("/account")
